@@ -1,5 +1,5 @@
 // @ts-check
-import { defineConfig } from 'astro/config';
+import { defineConfig, passthroughImageService } from 'astro/config';
 
 import tailwindcss from '@tailwindcss/vite';
 import vercel from '@astrojs/vercel';
@@ -15,6 +15,12 @@ export default defineConfig({
   // The two /oauth/notion/*callback pages stay static — they only bounce the
   // browser into the app's custom URL scheme.
   adapter: vercel(),
+  // No page uses astro:assets (logos are plain /public files, the OG image is
+  // astro-og-canvas), yet Astro injects a live /_image server function whenever
+  // any route is on-demand — backed by sharp + libheif by default. The no-op
+  // service drops sharp (~18 MB of native binaries) from the Vercel function
+  // and removes that image-decoder attack surface (GHSA-26w7-cxv4-gfx2 class).
+  image: { service: passthroughImageService() },
   // Astro 7 changed the default to 'jsx', which also strips whitespace between
   // inline elements; keep the Astro 6 behavior so page text spacing is unchanged.
   compressHTML: true,

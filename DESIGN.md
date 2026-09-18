@@ -105,7 +105,7 @@ _macOS app design below; the marketing site (`site/`) is documented at the end._
 # Marketing site (`site/`)
 
 The landing page is a separate Astro + Tailwind v4 project (build/deploy details
-live in the "Marketing site" section of `CLAUDE.md`). The look is deliberately
+live in `site/CLAUDE.md`). The look is deliberately
 **Vercel-inspired**: pure-white paper, near-black ink, hairline grays, and a
 faint technical-drawing grid. All site-wide tokens live in
 `site/src/styles/global.css` (`@theme`).

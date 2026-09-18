@@ -17,6 +17,17 @@ import Testing
 /// Gate: `SERIAL_ATTRIBUTION_LAB=1`. `SERIAL_LAB_RUN` is the replay output root,
 /// `SERIAL_LAB_FIXTURES` the fixture root (for ground truth), and optionally
 /// `SERIAL_LAB_ONLY` a single case name.
+///
+/// Baseline for the current rules (Sept 2026, macOS 27, M3 Pro) — compare any
+/// change to the speaker pass against it. Six 10-minute 1:1 excerpts with
+/// injected third voices: main-speaker entries 388/390, injected voices kept
+/// apart 11/14, speaker count right 6/6. Real 1:1s of 55 and 70 minutes: all
+/// 349 and 289 remote entries on one label. A known three-speaker call: three.
+/// The bounded quit path (no voice checks) splits 7 of 289 entries on the
+/// 70-minute 1:1. Diarizing an hour takes ~25s, the voice checks ~3s. Known
+/// misses: an ASR entry spanning two voices takes the majority voice, and the
+/// diarizer occasionally clusters a sub-second utterance with a brief distinct
+/// voice.
 @Suite("Speaker attribution lab (manual)", .serialized)
 struct SpeakerAttributionLabTests {
 

@@ -101,50 +101,130 @@ enum SpeakerReattribution {
         guard !labeled.isEmpty else {
             return ReattributionResult(entries: entries, leftoverLabelsByOriginalLabel: [:])
         }
-
-        var usedLabels = Set(labeled.map(\.label))
-        usedLabels.formUnion(entries.map(\.speaker))
-        var leftoverLabelsByOriginalLabel: [String: String] = [:]
-        var nextLeftoverIndex = 0
-
-        func nextLeftoverLabel() -> String {
-            repeat {
-                nextLeftoverIndex += 1
-                let label = "\(leftoverSpeakerPrefix) \(nextLeftoverIndex)"
-                if !usedLabels.contains(label) {
-                    usedLabels.insert(label)
-                    return label
-                }
-            } while true
+        var leftovers = LeftoverLabels(used: Set(labeled.map(\.label)).union(entries.map(\.speaker)))
+        let reattributed = entries.map { entry -> TranscriptEntry in
+            guard entry.source == .system else { return entry }
+            if let speaker = evidenceSpeaker(for: entry, among: labeled) ?? speaker(at: entry.timestamp, among: labeled) {
+                return entry.relabeled(speaker.label)
+            }
+            return entry.relabeled(leftovers.label(forOriginal: entry.speaker))
         }
+        return ReattributionResult(entries: reattributed, leftoverLabelsByOriginalLabel: leftovers.byOriginal)
+    }
 
-        let reattributed = entries.map { entry in
+    /// Per-entry voice checks allowed in one meeting (each costs one short
+    /// diarization per speaker). Past the budget, entries fall back to proximity.
+    static let maximumVerifications = 150
+
+    /// Production re-attribution. Each system entry is resolved in order of the
+    /// strength of the evidence available for it:
+    /// 1. the speaker whose evidence-backed speech overlaps it most;
+    /// 2. `verifier`: exactly one speaker confirmed as the same voice takes it,
+    ///    and a voice unlike every speaker goes to the leftover namespace — it is
+    ///    someone the offline pass never found, and must not be folded in. When
+    ///    the pass found a single remote voice, an inconclusive check keeps the
+    ///    entry with it: a leftover label there splits one person in two;
+    /// 3. the nearest speaker within `maximumGapSeconds`;
+    /// 4. the leftover namespace.
+    static func reattributeEntries(
+        _ entries: [TranscriptEntry],
+        speakers: [IdentifiedSpeaker],
+        verifier: (any VoiceVerifying)?,
+        verificationBudget: Int = maximumVerifications
+    ) async -> ReattributionResult {
+        guard let verifier else { return reattributeEntries(entries, speakers: speakers) }
+        let labeled = labelSpeakers(speakers)
+        guard !labeled.isEmpty else {
+            return ReattributionResult(entries: entries, leftoverLabelsByOriginalLabel: [:])
+        }
+        var leftovers = LeftoverLabels(used: Set(labeled.map(\.label)).union(entries.map(\.speaker)))
+        var budget = verificationBudget
+        var reattributed: [TranscriptEntry] = []
+        reattributed.reserveCapacity(entries.count)
+
+        for entry in entries {
             guard entry.source == .system else {
-                return entry
+                reattributed.append(entry)
+                continue
+            }
+            if let speaker = evidenceSpeaker(for: entry, among: labeled) {
+                reattributed.append(entry.relabeled(speaker.label))
+                continue
+            }
+            if budget >= labeled.count, !Task.isCancelled {
+                budget -= labeled.count
+                let region = OfflineSpeakerCluster.Span(start: entry.timestamp, end: max(entry.end, entry.timestamp))
+                var confirmed: [LabeledSpeaker] = []
+                var unlike = 0
+                for speaker in labeled {
+                    switch await verifier.verdict(for: region, reference: speaker.segments) {
+                    case .same: confirmed.append(speaker)
+                    case .different: unlike += 1
+                    case .undecided: break
+                    }
+                }
+                if confirmed.count == 1 {
+                    reattributed.append(entry.relabeled(confirmed[0].label))
+                    continue
+                }
+                if unlike == labeled.count {
+                    reattributed.append(entry.relabeled(leftovers.label(forOriginal: entry.speaker)))
+                    continue
+                }
+                if labeled.count == 1 {
+                    reattributed.append(entry.relabeled(labeled[0].label))
+                    continue
+                }
             }
             if let speaker = speaker(at: entry.timestamp, among: labeled) {
-                return TranscriptEntry(
-                    source: entry.source,
-                    speaker: speaker.label,
-                    text: entry.text,
-                    timestamp: entry.timestamp,
-                    end: entry.end
-                )
+                reattributed.append(entry.relabeled(speaker.label))
+            } else {
+                reattributed.append(entry.relabeled(leftovers.label(forOriginal: entry.speaker)))
             }
-            let leftoverLabel = leftoverLabelsByOriginalLabel[entry.speaker] ?? {
-                let label = nextLeftoverLabel()
-                leftoverLabelsByOriginalLabel[entry.speaker] = label
-                return label
-            }()
-            return TranscriptEntry(
-                source: entry.source,
-                speaker: leftoverLabel,
-                text: entry.text,
-                timestamp: entry.timestamp,
-                end: entry.end
-            )
         }
-        return ReattributionResult(entries: reattributed, leftoverLabelsByOriginalLabel: leftoverLabelsByOriginalLabel)
+        return ReattributionResult(entries: reattributed, leftoverLabelsByOriginalLabel: leftovers.byOriginal)
+    }
+
+    /// The speaker whose evidence-backed speech overlaps `entry` most. Spans
+    /// without evidence (FluidAudio's first-cluster default for frames nobody
+    /// voted on) never attribute anything; a zero-length entry needs a span
+    /// that contains its timestamp.
+    static func evidenceSpeaker(for entry: TranscriptEntry, among speakers: [LabeledSpeaker]) -> LabeledSpeaker? {
+        let start = entry.timestamp
+        let end = max(entry.end, entry.timestamp)
+        var best: (speaker: LabeledSpeaker, score: Double)?
+        for speaker in speakers {
+            var score = 0.0
+            for span in speaker.segments where span.hasEvidence {
+                if end > start {
+                    score += max(0, min(end, span.end) - max(start, span.start))
+                } else if span.start <= start, start <= span.end {
+                    score = max(score, 1)
+                }
+            }
+            if score > 0, score > (best?.score ?? 0) { best = (speaker, score) }
+        }
+        return best?.speaker
+    }
+
+    /// "Unknown speaker N" labels, one per original live-diarizer label, never
+    /// colliding with an existing label.
+    private struct LeftoverLabels {
+        var used: Set<String>
+        var byOriginal: [String: String] = [:]
+        var next = 0
+
+        mutating func label(forOriginal original: String) -> String {
+            if let existing = byOriginal[original] { return existing }
+            var label: String
+            repeat {
+                next += 1
+                label = "\(SpeakerReattribution.leftoverSpeakerPrefix) \(next)"
+            } while used.contains(label)
+            used.insert(label)
+            byOriginal[original] = label
+            return label
+        }
     }
 
     /// Markdown parser regression helper. Production uses the exact-entry overload
@@ -187,5 +267,11 @@ enum SpeakerReattribution {
             ) ?? line
         }
         return rewritten.joined(separator: "\n")
+    }
+}
+
+private extension TranscriptEntry {
+    func relabeled(_ speaker: String) -> TranscriptEntry {
+        TranscriptEntry(source: source, speaker: speaker, text: text, timestamp: timestamp, end: end)
     }
 }

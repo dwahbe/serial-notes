@@ -17,10 +17,19 @@ struct OfflineSpeakerCluster: Sendable, Equatable {
     struct Span: Sendable, Equatable {
         let start: Double
         let end: Double
+        /// Share of this span's frames that had real cluster votes (FluidAudio's
+        /// `qualityScore`). Zero means the diarizer had no evidence and fell back
+        /// to its first cluster — such spans are coverage, not attribution.
+        var quality: Float = 1
         var duration: Double { max(0, end - start) }
+        var hasEvidence: Bool { quality > 0 }
     }
 
     var totalSpeechSeconds: Double { segments.reduce(0) { $0 + $1.duration } }
+    /// Speech the diarizer actually attributed to this speaker. Size decisions use
+    /// this, never `totalSpeechSeconds`: the no-evidence default all lands in one
+    /// cluster and can make a near-empty cluster look like a real participant.
+    var evidenceSeconds: Double { segments.reduce(0) { $0 + ($1.hasEvidence ? $1.duration : 0) } }
 }
 
 /// A detected speaker paired with the identity decision for it.
@@ -79,38 +88,162 @@ actor OfflineSpeakerIdentifier {
         return Self.clusters(from: result)
     }
 
-    /// Diarize a recording into final speakers using the calibrated over-segment →
-    /// merge strategy. Default VBx clustering collapses distinct speakers into one
-    /// (especially on Bluetooth-mixed audio), so we force an over-segmentation
-    /// (`min: 2`) and then merge clusters whose centroids sit within `mergeThreshold`
-    /// cosine — i.e. one speaker the diarizer split into fragments. Calibration on
-    /// real audio: same speaker ≈ 0.96, different ≤ 0.31, so 0.5 separates cleanly.
-    /// Speakers below `minSpeechSeconds` are adopted into an embedding-matched
-    /// survivor when one exists (see `adopt`), else dropped as noise; results are
-    /// returned longest-talking first.
-    /// Merge bar for `speakers`. `Thresholds.provisional.fragmentAdoption` must
-    /// stay strictly below it — adoption exists to catch fragments this bar
-    /// missed (pinned by test).
+    /// Merge bar for `speakers`: clusters at or above this centroid cosine are one
+    /// speaker the diarizer over-split. Calibration on real audio: same speaker
+    /// ≈ 0.96, different ≤ 0.31.
     static let defaultMergeThreshold: Float = 0.5
 
+    /// Diarize a recording into final speakers.
+    ///
+    /// 1. Force an over-segmentation (`min: 2`) — default VBx clustering collapses
+    ///    distinct speakers into one, especially on Bluetooth-mixed audio — and
+    ///    keep segments of any length (FluidAudio drops isolated segments under
+    ///    1 s by default, which is where every "yeah" and "mm-hmm" went).
+    /// 2. Merge clusters at `mergeThreshold` cosine.
+    /// 3. Resolve small clusters (`resolveSmallClusters`): a brief voice is either
+    ///    an over-split fragment of someone else or a genuinely distinct person,
+    ///    and the embedding alone can't always tell. `verifier` settles it.
+    ///
+    /// Returned longest-talking first.
     func speakers(
         inRecordingAt url: URL,
         maxSpeakers: Int = 6,
-        mergeThreshold: Float = defaultMergeThreshold,
-        minSpeechSeconds: Double = 20
+        mergeThreshold: Float = defaultMergeThreshold
     ) async throws -> [OfflineSpeakerCluster] {
         try Task.checkCancellation()
-        let overSegment = OfflineDiarizerConfig.default.withSpeakers(min: 2, max: maxSpeakers)
-        let result = try await Self.diarize(url, models: loadedModels(), config: overSegment)
+        let models = try await loadedModels()
+        let result = try await Self.diarize(url, models: models, config: Self.overSegmentationConfig(maxSpeakers: maxSpeakers))
         try Task.checkCancellation()
-        // Merge first. A real speaker can be over-split into several individually
-        // short fragments; filtering first loses that speaker permanently. Noise still
-        // falls out after merging because it remains below the final duration floor.
-        return Self.mergeAndFilter(
-            Self.clusters(from: result),
-            threshold: mergeThreshold,
-            minSpeechSeconds: minSpeechSeconds
+        return await Self.finalSpeakers(
+            from: result,
+            mergeThreshold: mergeThreshold,
+            verifier: SpliceVoiceVerifier(recordingURL: url, models: models)
         )
+    }
+
+    /// Diarizer settings for `speakers`: a forced over-segmentation that keeps
+    /// segments of any length.
+    static func overSegmentationConfig(maxSpeakers: Int) -> OfflineDiarizerConfig {
+        var config = OfflineDiarizerConfig.default.withSpeakers(min: 2, max: maxSpeakers)
+        config.embedding.minSegmentDurationSeconds = 0
+        return config
+    }
+
+    /// Steps 2 and 3 of `speakers` over an existing diarization, longest-talking first.
+    static func finalSpeakers(
+        from result: DiarizationResult,
+        mergeThreshold: Float = defaultMergeThreshold,
+        verifier: (any VoiceVerifying)?
+    ) async -> [OfflineSpeakerCluster] {
+        await resolveSmallClusters(merge(clusters(from: result), threshold: mergeThreshold), verifier: verifier)
+            .sorted { $0.evidenceSeconds > $1.evidenceSeconds }
+    }
+
+    /// A verifier bound to `url` and the loaded models, for per-entry checks during
+    /// re-attribution. Nil when the models can't be loaded.
+    func voiceVerifier(forRecordingAt url: URL) async -> SpliceVoiceVerifier? {
+        guard let models = try? await loadedModels() else { return nil }
+        return SpliceVoiceVerifier(recordingURL: url, models: models)
+    }
+
+    /// Clusters this small might be a fragment of someone else rather than their
+    /// own speaker. A real participant who talks for longer than both limits is
+    /// never second-guessed.
+    static let smallClusterSeconds: Double = 30
+    static let smallClusterShare: Double = 0.03
+    /// At or above this cosine to the nearest large speaker, a small cluster is
+    /// that speaker. Measured on real calls: same-person fragments 0.33-0.44,
+    /// injected distinct voices -0.03 to 0.14 — but distinct participants of one
+    /// call have also measured 0.15-0.35, so the band between the two bars is
+    /// ambiguous and the voice check decides it.
+    static let sameVoiceCosine: Float = 0.4
+    /// Below this cosine the embedding itself says "different voice".
+    static let differentVoiceCosine: Float = 0.2
+    /// In the ambiguous band, a cluster stays apart only when at least this many
+    /// probes say "different" and none says "same". Over-split fragments are
+    /// one person's atypical speech (laughter, a raised voice, crosstalk), which
+    /// the check called "different" on one probe in six; it called a distinct
+    /// voice "same" on one probe in ten.
+    static let ambiguousBandDistinctVerdicts = 2
+    static let verificationProbes = 3
+    static let minProbeSeconds = 0.8
+
+    enum SmallClusterFate: Equatable {
+        /// Fold into the nearest large speaker.
+        case merge
+        /// A distinct voice: keep as its own speaker.
+        case keep
+        /// Unresolvable: drop the cluster and resolve its entries one by one.
+        case drop
+    }
+
+    /// Decide a small cluster from its cosine to the nearest large speaker and the
+    /// voice-check verdicts on its probes.
+    static func smallClusterFate(cosine: Float, same: Int, different: Int) -> SmallClusterFate {
+        if cosine >= sameVoiceCosine { return .merge }
+        if cosine >= differentVoiceCosine {
+            return different >= ambiguousBandDistinctVerdicts && same == 0 ? .keep : .merge
+        }
+        if same > different { return .merge }
+        return different > 0 ? .keep : .drop
+    }
+
+    /// Whether `cluster` is under either small-cluster limit, given the
+    /// evidence-backed speech of every cluster in the recording.
+    static func isSmallCluster(_ cluster: OfflineSpeakerCluster, evidenceSeconds total: Double) -> Bool {
+        cluster.evidenceSeconds < smallClusterSeconds || cluster.evidenceSeconds < smallClusterShare * total
+    }
+
+    /// Decide each small cluster's fate against the large ones: probe up to
+    /// `verificationProbes` of its longest evidence spans with `verifier` (unless
+    /// the embedding alone settles it) and apply `smallClusterFate`.
+    ///
+    /// A voice becomes its own speaker only when the verifier says it is
+    /// different; a dissimilar cluster nobody could verify is dropped rather than
+    /// guessed into someone else. With no large cluster to compare against, every
+    /// cluster stands.
+    static func resolveSmallClusters(
+        _ clusters: [OfflineSpeakerCluster],
+        verifier: (any VoiceVerifying)?
+    ) async -> [OfflineSpeakerCluster] {
+        let total = clusters.reduce(0) { $0 + $1.evidenceSeconds }
+        var large = clusters.filter { !isSmallCluster($0, evidenceSeconds: total) }
+        let small = clusters
+            .filter { isSmallCluster($0, evidenceSeconds: total) }
+            .sorted { $0.evidenceSeconds > $1.evidenceSeconds }
+        guard !large.isEmpty else { return clusters }
+
+        var distinct: [OfflineSpeakerCluster] = []
+        for cluster in small {
+            guard !Task.isCancelled else { break }
+            let ranked = large.indices
+                .map { ($0, SpeakerIdentityMatcher.cosineSimilarity(cluster.embedding, large[$0].embedding)) }
+                .sorted { $0.1 > $1.1 }
+            guard let (nearest, cosine) = ranked.first else { continue }
+
+            var same = 0
+            var different = 0
+            if cosine < sameVoiceCosine, let verifier {
+                let probes = cluster.segments
+                    .filter { $0.hasEvidence && $0.duration >= minProbeSeconds }
+                    .sorted { $0.duration > $1.duration }
+                    .prefix(verificationProbes)
+                for probe in probes {
+                    switch await verifier.verdict(for: probe, reference: large[nearest].segments) {
+                    case .same: same += 1
+                    case .different: different += 1
+                    case .undecided: break
+                    }
+                }
+            }
+
+            switch smallClusterFate(cosine: cosine, same: same, different: different) {
+            case .merge: large[nearest] = combine(large[nearest], cluster)
+            case .keep: distinct.append(cluster)
+            case .drop: break
+            }
+        }
+        return large + distinct
     }
 
     /// The full identity pass: diarize the recording into final speakers, then match
@@ -137,7 +270,7 @@ actor OfflineSpeakerIdentifier {
         let result = try await Self.diarize(url, models: loadedModels(), config: config)
         try Task.checkCancellation()
         return Self.clusters(from: result)
-            .max(by: { $0.totalSpeechSeconds < $1.totalSpeechSeconds })
+            .max(by: { $0.evidenceSeconds < $1.evidenceSeconds })
             .flatMap { $0.embedding.isEmpty ? nil : $0.embedding }
     }
 
@@ -207,7 +340,8 @@ actor OfflineSpeakerIdentifier {
         for segment in result.segments {
             let span = OfflineSpeakerCluster.Span(
                 start: Double(segment.startTimeSeconds),
-                end: Double(segment.endTimeSeconds)
+                end: Double(segment.endTimeSeconds),
+                quality: segment.qualityScore
             )
             spansBySpeaker[segment.speakerId, default: []].append(span)
             if fallbackEmbedding[segment.speakerId] == nil, !segment.embedding.isEmpty {
@@ -247,68 +381,11 @@ actor OfflineSpeakerIdentifier {
         return groups
     }
 
-    /// Production post-processing, factored out so the "merge before duration
-    /// filtering" invariant is directly unit-testable without loading models.
-    /// Sub-floor clusters are offered for adoption instead of being discarded,
-    /// so the duration floor gates *who becomes a speaker*, not which speech
-    /// keeps attribution coverage. The adoption cut-offs live in
-    /// `SpeakerIdentityMatcher.Thresholds` alongside the naming thresholds.
-    static func mergeAndFilter(
-        _ clusters: [OfflineSpeakerCluster],
-        threshold: Float,
-        minSpeechSeconds: Double,
-        adoptionThreshold: Float = SpeakerIdentityMatcher.Thresholds.provisional.fragmentAdoption,
-        adoptionMargin: Float = SpeakerIdentityMatcher.Thresholds.provisional.fragmentAdoptionMargin
-    ) -> [OfflineSpeakerCluster] {
-        let merged = merge(clusters, threshold: threshold)
-        let survivors = merged.filter { $0.totalSpeechSeconds >= minSpeechSeconds }
-        let fragments = merged.filter { $0.totalSpeechSeconds < minSpeechSeconds }
-        return adopt(fragments, into: survivors, threshold: adoptionThreshold, margin: adoptionMargin)
-            .sorted { $0.totalSpeechSeconds > $1.totalSpeechSeconds }
-    }
-
-    /// Fold each sub-floor fragment into the surviving cluster its embedding
-    /// matches: best survivor at or above `threshold` cosine, and — when there is
-    /// a runner-up — ahead of it by at least `margin`. A fragment that matches no
-    /// survivor is dropped exactly as before (with no survivors at all, every
-    /// fragment is); `SpeakerReattribution`'s leftover "Unknown speaker"
-    /// namespace remains the backstop for its transcript entries. This is
-    /// attribution-only recovery: a fragment can extend a speaker's coverage but
-    /// never becomes a nameable speaker itself.
-    static func adopt(
-        _ fragments: [OfflineSpeakerCluster],
-        into survivors: [OfflineSpeakerCluster],
-        threshold: Float,
-        margin: Float
-    ) -> [OfflineSpeakerCluster] {
-        var adopted = survivors
-        for fragment in fragments {
-            // Score against the post-merge survivor centroids, not the running
-            // combined ones, so adoption order can't change which survivor a
-            // fragment matches. Ties keep the first survivor encountered.
-            var best: (index: Int, similarity: Float)?
-            var runnerUp = -Float.greatestFiniteMagnitude
-            for index in survivors.indices {
-                let similarity = SpeakerIdentityMatcher.cosineSimilarity(fragment.embedding, survivors[index].embedding)
-                if let current = best, similarity <= current.similarity {
-                    runnerUp = max(runnerUp, similarity)
-                } else {
-                    runnerUp = best?.similarity ?? runnerUp
-                    best = (index, similarity)
-                }
-            }
-            guard let best, best.similarity >= threshold else { continue }
-            if survivors.count > 1, best.similarity - runnerUp < margin { continue }
-            adopted[best.index] = combine(adopted[best.index], fragment)
-        }
-        return adopted
-    }
-
-    /// Combine two clusters: union of segments (time-sorted), duration-weighted +
-    /// re-normalized centroid. Keeps the first cluster's id.
+    /// Combine two clusters: union of segments (time-sorted), centroid weighted by
+    /// evidence-backed speech and re-normalized. Keeps the first cluster's id.
     private static func combine(_ a: OfflineSpeakerCluster, _ b: OfflineSpeakerCluster) -> OfflineSpeakerCluster {
-        let wa = Float(max(a.totalSpeechSeconds, 0.001))
-        let wb = Float(max(b.totalSpeechSeconds, 0.001))
+        let wa = Float(max(a.evidenceSeconds, 0.001))
+        let wb = Float(max(b.evidenceSeconds, 0.001))
         let dim = max(a.embedding.count, b.embedding.count)
         var emb = [Float](repeating: 0, count: dim)
         for k in 0..<dim {

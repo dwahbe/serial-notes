@@ -31,24 +31,37 @@ enum StreamingCoverage: Equatable, Sendable {
     var isComplete: Bool { self == .complete }
 }
 
-/// Await `operation`'s value, giving up at `timeout` (returns nil) — in which
-/// case the operation keeps running detached (its work must be safe to outlive
-/// the wait; see callers). First-resume-wins by design: a task group is NOT
-/// usable here because the group would join a child that is itself blocked
-/// awaiting a non-cancellable `Task.value`, defeating the timeout. This is one
-/// of two audited resume-once gates in the codebase (the other is
+/// Await `operation`'s value, giving up at `timeout` (returns nil). By default
+/// the abandoned operation keeps running detached (its work must be safe to
+/// outlive the wait; see callers). With `cancelOperationOnTimeout`, the gate
+/// also cancels it — the right choice for model requests, which stop promptly
+/// when cancelled and otherwise keep competing with the next request.
+///
+/// First-resume-wins by design: a task group is NOT usable here because the
+/// group would join a child that is itself blocked awaiting a non-cancellable
+/// `Task.value`, defeating the timeout. Cancellation is requested, never
+/// awaited, so the caller's bound holds even for work that ignores it. This is
+/// one of two audited resume-once gates in the codebase (the other is
 /// `RecordingState.awaitAttachOrQuitBegins`, which races an external event
 /// rather than a timeout) — extend one of them rather than hand-rolling another.
-func awaitOrTimeout<T: Sendable>(_ timeout: Duration, _ operation: @escaping @Sendable () async -> T) async -> T? {
+func awaitOrTimeout<T: Sendable>(
+    _ timeout: Duration,
+    cancelOperationOnTimeout: Bool = false,
+    _ operation: @escaping @Sendable () async -> T
+) async -> T? {
     await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
         let resumed = OSAllocatedUnfairLock(initialState: false)
+        let work = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
         let watchdog = Task {
             try? await Task.sleep(for: timeout)
             if !resumed.withLock({ let was = $0; $0 = true; return was }) {
+                if cancelOperationOnTimeout {
+                    work.withLock { $0 }?.cancel()
+                }
                 continuation.resume(returning: nil)
             }
         }
-        Task {
+        let task = Task {
             let value = await operation()
             if !resumed.withLock({ let was = $0; $0 = true; return was }) {
                 // Don't leave the watchdog sleeping out its full timeout after
@@ -57,6 +70,7 @@ func awaitOrTimeout<T: Sendable>(_ timeout: Duration, _ operation: @escaping @Se
                 continuation.resume(returning: value)
             }
         }
+        work.withLock { $0 = task }
     }
 }
 

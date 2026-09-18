@@ -117,141 +117,211 @@ struct OfflineSpeakerIdentifierTests {
         #expect(merged.count == 1)
     }
 
-    @Test("mergeAndFilter retains a speaker split into individually short fragments")
-    func mergeBeforeDurationFilter() {
-        let retained = OfflineSpeakerIdentifier.mergeAndFilter(
-            [cluster("a", [1, 0], speechSeconds: 12),
-             cluster("a2", [1, 0], speechSeconds: 12),
-             cluster("noise", [0, 1], speechSeconds: 4)],
-            threshold: 0.5,
-            minSpeechSeconds: 20)
-        #expect(retained.count == 1)
-        #expect(abs(retained[0].totalSpeechSeconds - 24) < 1e-6)
+    @Test("Diarizer quality scores travel with each span")
+    func spansCarryQuality() {
+        let result = DiarizationResult(segments: [
+            TimedSpeakerSegment(speakerId: "0", embedding: [1, 0], startTimeSeconds: 0, endTimeSeconds: 2, qualityScore: 1),
+            TimedSpeakerSegment(speakerId: "0", embedding: [1, 0], startTimeSeconds: 3, endTimeSeconds: 3.4, qualityScore: 0),
+        ])
+        let spans = OfflineSpeakerIdentifier.clusters(from: result)[0].segments
+        #expect(spans.map(\.quality) == [1, 0])
+        #expect(spans.map(\.hasEvidence) == [true, false])
     }
 
-    // MARK: - fragment adoption (sub-floor clusters folded into survivors)
+    // MARK: - small-cluster resolution
 
     private func cluster(_ id: String, _ embedding: [Float], from start: Double, to end: Double) -> OfflineSpeakerCluster {
         OfflineSpeakerCluster(id: id, embedding: embedding, segments: [.init(start: start, end: end)])
     }
 
-    // Unit vector at a chosen cosine from [1, 0], so tests read as similarities.
+    /// Unit vector at a chosen cosine from [1, 0], so tests read as similarities.
     private func embedding(cosine: Float) -> [Float] {
         [cosine, (1 - cosine * cosine).squareRoot()]
     }
 
-    @Test("Adoption bar sits strictly below the merge bar")
-    func adoptionBarBelowMergeBar() {
-        // Adoption exists to catch fragments the merge bar missed; at or above
-        // it the two-stage design collapses into plain merging.
-        #expect(
-            SpeakerIdentityMatcher.Thresholds.provisional.fragmentAdoption
-                < OfflineSpeakerIdentifier.defaultMergeThreshold)
+    /// Scripted verifier: returns `verdict` for every probe and counts calls.
+    private final class ScriptedVerifier: VoiceVerifying, @unchecked Sendable {
+        let answer: VoiceVerdict
+        private let lock = NSLock()
+        private var count = 0
+        init(_ answer: VoiceVerdict) { self.answer = answer }
+        var calls: Int { lock.withLock { count } }
+        func verdict(for region: OfflineSpeakerCluster.Span, reference: [OfflineSpeakerCluster.Span]) async -> VoiceVerdict {
+            lock.withLock { count += 1 }
+            return answer
+        }
     }
 
-    @Test("Sub-floor fragment below the merge bar but above the adoption bar joins the sole survivor")
-    func adoptsCallStartFragment() {
-        // The 1:1 regression: the call-opening greeting misses the 0.5 merge bar
-        // (cosine 0.45), falls under the 20s floor, and must not become a
-        // leftover "Unknown speaker" when its voice matches the only survivor.
-        let retained = OfflineSpeakerIdentifier.mergeAndFilter(
-            [cluster("main", [1, 0], from: 10, to: 110),
+    @Test("The voice-similarity bars are ordered below the merge bar")
+    func thresholdsAreOrdered() {
+        #expect(OfflineSpeakerIdentifier.differentVoiceCosine < OfflineSpeakerIdentifier.sameVoiceCosine)
+        #expect(OfflineSpeakerIdentifier.sameVoiceCosine < OfflineSpeakerIdentifier.defaultMergeThreshold)
+    }
+
+    @Test("Small-cluster fate by similarity band and verdicts", arguments: [
+        // Similar enough: merge whatever the checks say.
+        (Float(0.45), 0, 3, OfflineSpeakerIdentifier.SmallClusterFate.merge),
+        // Ambiguous band: only unanimous, repeated "different" keeps it apart.
+        (0.37, 1, 1, .merge),   // the 70-minute 1:1's phantom: one unclear, one each way
+        (0.33, 2, 1, .merge),
+        (0.30, 0, 1, .merge),
+        (0.30, 0, 0, .merge),
+        (0.32, 0, 2, .keep),
+        (0.25, 0, 3, .keep),
+        // Dissimilar: the majority decides, and nothing verified drops it.
+        (0.07, 1, 2, .keep),
+        (0.10, 1, 1, .keep),
+        (0.10, 2, 1, .merge),
+        (0.05, 0, 0, .drop),
+    ])
+    func smallClusterFate(cosine: Float, same: Int, different: Int, expected: OfflineSpeakerIdentifier.SmallClusterFate) {
+        #expect(OfflineSpeakerIdentifier.smallClusterFate(cosine: cosine, same: same, different: different) == expected)
+    }
+
+    @Test("A small cluster that resembles a large speaker joins it without a voice check")
+    func similarFragmentMergesWithoutVerification() async {
+        let verifier = ScriptedVerifier(.different)
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 10, to: 610),
              cluster("greeting", embedding(cosine: 0.45), from: 0, to: 4)],
-            threshold: 0.5,
-            minSpeechSeconds: 20)
-        #expect(retained.count == 1)
-        #expect(retained[0].id == "main")
-        #expect(abs(retained[0].totalSpeechSeconds - 104) < 1e-6)
-        #expect(retained[0].segments.map(\.start) == [0, 10])
+            verifier: verifier
+        )
+        #expect(resolved.count == 1)
+        #expect(resolved[0].segments.map(\.start) == [0, 10])
+        #expect(verifier.calls == 0)
     }
 
-    @Test("A genuinely different sub-floor voice is still dropped")
-    func dropsUnmatchedFragment() {
-        let retained = OfflineSpeakerIdentifier.mergeAndFilter(
-            [cluster("main", [1, 0], from: 0, to: 100),
-             cluster("brief-guest", [0, 1], from: 100, to: 104)],
-            threshold: 0.5,
-            minSpeechSeconds: 20)
-        #expect(retained.count == 1)
-        #expect(abs(retained[0].totalSpeechSeconds - 100) < 1e-6)
+    @Test("A brief distinct voice stays its own speaker when the voice check says different")
+    func distinctBriefVoiceIsKept() async {
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600),
+             cluster("guest", embedding(cosine: 0.05), from: 600, to: 609)],
+            verifier: ScriptedVerifier(.different)
+        )
+        #expect(Set(resolved.map(\.id)) == ["main", "guest"])
     }
 
-    @Test("Fragment just below the adoption bar is dropped")
-    func dropsFragmentBelowAdoptionThreshold() {
-        let retained = OfflineSpeakerIdentifier.mergeAndFilter(
-            [cluster("main", [1, 0], from: 0, to: 100),
-             cluster("frag", embedding(cosine: 0.35), from: 100, to: 104)],
-            threshold: 0.5,
-            minSpeechSeconds: 20)
-        #expect(retained.count == 1)
-        #expect(abs(retained[0].totalSpeechSeconds - 100) < 1e-6)
+    @Test("A dissimilar fragment the voice check calls the same voice is merged")
+    func verifiedSameVoiceMerges() async {
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600),
+             cluster("excited", embedding(cosine: 0.15), from: 600, to: 620)],
+            verifier: ScriptedVerifier(.same)
+        )
+        #expect(resolved.map(\.id) == ["main"])
+        #expect(abs(resolved[0].totalSpeechSeconds - 620) < 1e-6)
     }
 
-    @Test("Ambiguous fragment between two survivors is dropped by the margin guard")
-    func marginGuardDropsAmbiguousFragment() {
-        let survivors = [
-            cluster("a", [1, 0], from: 0, to: 30),
-            cluster("b", [0, 1], from: 40, to: 70),
-        ]
-        // Normalized similarities: ≈0.74 to a, ≈0.68 to b — both clear the
-        // threshold, but the 0.06 lead is inside the 0.1 margin.
-        let adopted = OfflineSpeakerIdentifier.adopt(
-            [cluster("frag", [0.6, 0.55], from: 80, to: 84)],
-            into: survivors,
-            threshold: 0.4,
-            margin: 0.1)
-        #expect(adopted == survivors)
+    @Test("In the ambiguous band a single \"different\" probe is not enough to split a speaker")
+    func ambiguousBandNeedsRepeatedDifferent() async {
+        let oneProbe = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600),
+             cluster("laugh", embedding(cosine: 0.35), from: 600, to: 612)],
+            verifier: ScriptedVerifier(.different)
+        )
+        #expect(oneProbe.map(\.id) == ["main"])
+
+        let threeProbes = OfflineSpeakerCluster(
+            id: "guest", embedding: embedding(cosine: 0.35),
+            segments: [.init(start: 600, end: 604), .init(start: 610, end: 614), .init(start: 620, end: 624)]
+        )
+        let kept = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600), threeProbes],
+            verifier: ScriptedVerifier(.different)
+        )
+        #expect(Set(kept.map(\.id)) == ["main", "guest"])
     }
 
-    @Test("Clear-winner fragment adopts into the matching survivor only")
-    func clearWinnerAdopts() {
-        let adopted = OfflineSpeakerIdentifier.adopt(
-            [cluster("frag", [1, 0], from: 80, to: 84)],
-            into: [cluster("a", [1, 0], from: 0, to: 30),
-                   cluster("b", [0, 1], from: 40, to: 70)],
-            threshold: 0.4,
-            margin: 0.1)
-        #expect(adopted.count == 2)
-        #expect(adopted[0].id == "a")
-        #expect(abs(adopted[0].totalSpeechSeconds - 34) < 1e-6)
-        #expect(adopted[0].segments.map(\.start) == [0, 80])
-        #expect(abs(adopted[1].totalSpeechSeconds - 30) < 1e-6)
+    @Test("With no verdict, a fragment merges only above the different-voice bar")
+    func undecidedUsesFallbackBar() async {
+        let near = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600), cluster("near", embedding(cosine: 0.25), from: 600, to: 605)],
+            verifier: ScriptedVerifier(.undecided)
+        )
+        #expect(near.map(\.id) == ["main"])
+        #expect(abs(near[0].totalSpeechSeconds - 605) < 1e-6)
+
+        let far = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600), cluster("far", embedding(cosine: 0.05), from: 600, to: 605)],
+            verifier: ScriptedVerifier(.undecided)
+        )
+        // Neither merged nor kept: its entries are resolved one by one.
+        #expect(far.map(\.id) == ["main"])
+        #expect(abs(far[0].totalSpeechSeconds - 600) < 1e-6)
     }
 
-    @Test("Multiple matching fragments accumulate into the same survivor")
-    func fragmentsAccumulate() {
-        let retained = OfflineSpeakerIdentifier.mergeAndFilter(
-            [cluster("main", [1, 0], from: 20, to: 70),
-             cluster("f1", embedding(cosine: 0.45), from: 0, to: 3),
-             cluster("f2", embedding(cosine: 0.48), from: 5, to: 9)],
-            threshold: 0.5,
-            minSpeechSeconds: 20)
-        #expect(retained.count == 1)
-        #expect(retained[0].id == "main")
-        #expect(abs(retained[0].totalSpeechSeconds - 57) < 1e-6)
-        #expect(retained[0].segments.map(\.start) == [0, 5, 20])
+    @Test("Zero-evidence spans are never used as voice-check probes")
+    func probesRequireEvidence() async {
+        let verifier = ScriptedVerifier(.different)
+        let noEvidence = OfflineSpeakerCluster(id: "ghost", embedding: embedding(cosine: 0.05),
+                                               segments: [.init(start: 600, end: 610, quality: 0)])
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600), noEvidence],
+            verifier: verifier
+        )
+        #expect(verifier.calls == 0)
+        #expect(resolved.map(\.id) == ["main"])
     }
 
-    @Test("All-fragment input still yields no speakers")
-    func noSurvivorsMeansNoSpeakers() {
-        // Nothing clears the floor → the pass reports empty and the caller falls
-        // back to the streaming path, exactly as before adoption existed.
-        let retained = OfflineSpeakerIdentifier.mergeAndFilter(
-            [cluster("a", [1, 0], speechSeconds: 5),
-             cluster("b", [0, 1], speechSeconds: 5)],
-            threshold: 0.5,
-            minSpeechSeconds: 20)
-        #expect(retained.isEmpty)
+    @Test("A speaker who talks past both small-cluster limits is never second-guessed")
+    func largeSpeakersAreUntouched() async {
+        let verifier = ScriptedVerifier(.same)
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("a", [1, 0], from: 0, to: 600),
+             cluster("b", embedding(cosine: 0.1), from: 600, to: 700)],
+            verifier: verifier
+        )
+        #expect(Set(resolved.map(\.id)) == ["a", "b"])
+        #expect(verifier.calls == 0)
     }
 
-    @Test("Fragment with no usable embedding is dropped, not crashed on")
-    func emptyEmbeddingFragmentDropped() {
-        let retained = OfflineSpeakerIdentifier.mergeAndFilter(
-            [cluster("main", [1, 0], from: 0, to: 100),
-             cluster("frag", [], from: 100, to: 104)],
-            threshold: 0.5,
-            minSpeechSeconds: 20)
-        #expect(retained.count == 1)
-        #expect(abs(retained[0].totalSpeechSeconds - 100) < 1e-6)
+    @Test("With no large speaker to compare against, every cluster stands")
+    func allSmallClustersStand() async {
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("a", [1, 0], from: 0, to: 10), cluster("b", [0, 1], from: 10, to: 15)],
+            verifier: ScriptedVerifier(.same)
+        )
+        #expect(resolved.count == 2)
+    }
+
+    @Test("A fragment with no usable embedding is handled, not crashed on")
+    func emptyEmbeddingFragment() async {
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600), cluster("blank", [], from: 600, to: 602)],
+            verifier: ScriptedVerifier(.undecided)
+        )
+        #expect(resolved.map(\.id) == ["main"])
+    }
+
+    @Test("Size is evidence-backed speech: the no-evidence default can't make a phantom look large")
+    func paddedClusterIsSmall() async {
+        // Measured on a three-speaker call: 34.5 s of spans, 7.8 s with evidence.
+        let phantom = OfflineSpeakerCluster(
+            id: "default", embedding: embedding(cosine: 0.12),
+            segments: [.init(start: 600, end: 607.8), .init(start: 700, end: 726.7, quality: 0)]
+        )
+        #expect(abs(phantom.totalSpeechSeconds - 34.5) < 1e-6)
+        #expect(abs(phantom.evidenceSeconds - 7.8) < 1e-6)
+        #expect(OfflineSpeakerIdentifier.isSmallCluster(phantom, evidenceSeconds: 607.8))
+
+        let resolved = await OfflineSpeakerIdentifier.resolveSmallClusters(
+            [cluster("main", [1, 0], from: 0, to: 600), phantom],
+            verifier: ScriptedVerifier(.undecided)
+        )
+        #expect(resolved.map(\.id) == ["main"])
+    }
+
+    @Test("Final speakers are ordered by evidence-backed speech")
+    func finalSpeakersOrderByEvidence() async {
+        let result = DiarizationResult(
+            segments: [
+                TimedSpeakerSegment(speakerId: "0", embedding: [1, 0], startTimeSeconds: 0, endTimeSeconds: 5, qualityScore: 1),
+                TimedSpeakerSegment(speakerId: "0", embedding: [1, 0], startTimeSeconds: 5, endTimeSeconds: 25, qualityScore: 0),
+                TimedSpeakerSegment(speakerId: "1", embedding: [0, 1], startTimeSeconds: 30, endTimeSeconds: 40, qualityScore: 1),
+            ],
+            speakerDatabase: ["0": [1, 0], "1": [0, 1]]
+        )
+        let speakers = await OfflineSpeakerIdentifier.finalSpeakers(from: result, verifier: nil)
+        #expect(speakers.map(\.id) == ["1", "0"])
     }
 }

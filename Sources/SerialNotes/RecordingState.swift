@@ -557,7 +557,7 @@ final class RecordingState {
             )
             surfaceNotesFailure(failureMessage, isAppQuit: isAppQuit)
         }
-        finalizeSession(session: session, context: context)
+        finalizeSession(session: session, context: context, summary: finalization.summaryDiagnostics)
         runOrDeferPostMeetingActions(session: session, context: context, pendingSpeakerCount: finalization.pendingSpeakerCount)
         speakerCandidatePreparationTask?.cancel()
         speakerCandidatePreparationTask = nil
@@ -757,10 +757,10 @@ final class RecordingState {
         }
     }
 
-    private func finalizeSession(session: RecordingSession, context: StopContext) {
+    private func finalizeSession(session: RecordingSession, context: StopContext, summary: SummaryDiagnostics? = nil) {
         let stats = session.captureStats ?? AudioCaptureStats()
 
-        writeSessionJSON(session: session, stats: stats, context: context)
+        writeSessionJSON(session: session, stats: stats, context: context, summary: summary)
         writeMeetingAudioDiagnosticsIfNeeded(sessionDir: session.directory, diagnostics: context.meetingDiagnostics)
 
         // Only warn when zero buffers arrived for a recording long enough that
@@ -795,7 +795,8 @@ final class RecordingState {
     private func writeSessionJSON(
         session: RecordingSession,
         stats: AudioCaptureStats,
-        context: StopContext
+        context: StopContext,
+        summary: SummaryDiagnostics?
     ) {
         let payload = SessionDiagnostics(
             startedAt: session.startDate,
@@ -808,7 +809,8 @@ final class RecordingState {
             mic: stats.mic,
             system: stats.system,
             enrolledProfiles: voiceProfileStore?.profiles.map { $0.name } ?? [],
-            meeting: context.meetingDiagnostics
+            meeting: context.meetingDiagnostics,
+            summary: summary
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -995,6 +997,8 @@ private struct SessionDiagnostics: Codable {
     let system: AudioStreamStats
     let enrolledProfiles: [String]
     let meeting: MeetingSessionDiagnostics?
+    /// Metadata only — never summary text.
+    let summary: SummaryDiagnostics?
 }
 
 /// The finalization inputs frozen at the stop press. The session itself (dir,

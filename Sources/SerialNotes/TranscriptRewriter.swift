@@ -1,4 +1,5 @@
 import Foundation
+import os
 @preconcurrency import FoundationModels
 
 protocol TranscriptRewriter: Sendable {
@@ -13,10 +14,25 @@ extension TranscriptRewriter where Self == HeuristicRewriter {
 }
 
 enum TranscriptRewriterFactory {
+#if DEBUG
+    /// Test-only seam, compiled out of release builds. `TranscriptionService`
+    /// builds its rewriter through this factory rather than taking one as a
+    /// parameter, so a test that needs a controllable rewriter (one that never
+    /// returns, to exercise the drain deadline; the heuristic one, to keep a
+    /// replay off the on-device model) installs it here.
+    static let overrideForTesting =
+        OSAllocatedUnfairLock<(@Sendable () -> any TranscriptRewriter)?>(initialState: nil)
+#endif
+
     /// Pick the best available rewriter. Falls back to a heuristic if Foundation
     /// Models is not ready on this device (Apple Intelligence off, unsupported
     /// hardware, model still downloading, etc.).
     static func make() -> any TranscriptRewriter {
+#if DEBUG
+        if let override = overrideForTesting.withLock({ $0 }) {
+            return override()
+        }
+#endif
         switch SystemLanguageModel.default.availability {
         case .available:
             return FoundationModelsRewriter()
@@ -67,7 +83,17 @@ actor FoundationModelsRewriter: TranscriptRewriter {
     /// Greedy decoding: this is a fidelity edit, not a generative task, and
     /// sampling randomness is what produces the word changes that trip the
     /// word guard into the heuristic fallback.
+    ///
+    /// `samplingMode:` is the macOS 27 SDK's spelling of `sampling:` — a pure
+    /// rename, back-deployed onto the old initializer, so decoding is identical.
+    /// The gate is on the SDK, not the OS: release builds still compile against
+    /// the macOS 26 SDK (FoundationModels 1.x), where the new spelling doesn't
+    /// exist. FoundationModels is 2.0 in the macOS 27 SDK.
+    #if canImport(FoundationModels, _version: 2.0)
+    private static let generationOptions = GenerationOptions(samplingMode: .greedy)
+    #else
     private static let generationOptions = GenerationOptions(sampling: .greedy)
+    #endif
 
     private var rewriteInFlight = false
 
@@ -468,17 +494,46 @@ enum TranscriptTextProcessing {
 /// that can hang indefinitely if the model stalls.
 struct TimeoutError: Error {}
 
+/// Run `operation`, throwing `TimeoutError` if it has not produced a value
+/// within `duration`.
+///
+/// Two guarantees, in this order:
+/// 1. **The caller's wait is bounded**, even if the operation ignores
+///    cancellation. That is why this delegates to `awaitOrTimeout`, the audited
+///    resume-once gate, rather than a task group: a group only returns once
+///    *every* child has completed, so a child that doesn't honor cancellation
+///    holds the timeout hostage. Do not reintroduce a task group here or in
+///    `drainRewriteTasks`.
+/// 2. **The operation is cancelled when the deadline wins.** On macOS 27 a
+///    cancelled `LanguageModelSession.respond` stops at once, while one that is
+///    merely abandoned keeps inferring and nearly doubled the latency of the
+///    next request in measurement — enough to push a whole meeting's worth of
+///    summary requests over their deadlines.
+///
+/// Callers that must not admit a late result still need their own
+/// session-scoping on top of this (see `TranscriptionService`'s session id
+/// checks).
 func withTimeout<T: Sendable>(
     _ duration: Duration,
     operation: @Sendable @escaping () async throws -> T
 ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
-        group.addTask { try await operation() }
-        group.addTask {
-            try await Task.sleep(for: duration)
-            throw TimeoutError()
+    // `any Error` is not Sendable, so the thrown error can't ride the closure's
+    // return type out of the gate. Park it in the lock instead and rethrow on
+    // this side; the lock is written at most once, before the gate resumes.
+    let thrown = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+
+    let outcome: T?? = await awaitOrTimeout(duration, cancelOperationOnTimeout: true) { () async -> T? in
+        do {
+            return try await operation()
+        } catch {
+            thrown.withLock { $0 = error }
+            return nil
         }
-        defer { group.cancelAll() }
-        return try await group.next()!
     }
+
+    // Outer nil: the gate hit its deadline and the operation is still running.
+    guard let completed = outcome else { throw TimeoutError() }
+    // Inner nil: the operation finished in time by throwing.
+    if let value = completed { return value }
+    throw thrown.withLock { $0 } ?? TimeoutError()
 }

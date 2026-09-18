@@ -97,12 +97,19 @@ enum TranscriptFormatter {
     /// Renders the summary + action items sections that go between the header
     /// and the first speaker entry. Returns an empty string when both sections
     /// are empty so callers can splice unconditionally.
+    /// Shown under a section built from most, but not all, of the meeting.
+    static let partialSummaryNote = "_Part of this meeting couldn't be summarized, so this summary may be incomplete._"
+    static let partialActionItemsNote = "_Part of this meeting couldn't be processed, so this list may be incomplete._"
+
     static func summarySections(_ result: SummaryResult) -> String {
         var out = ""
         if !result.summary.isEmpty {
             out += "## Summary\n\n"
             for bullet in result.summary {
                 out += "- \(bullet)\n"
+            }
+            if result.summaryIsPartial {
+                out += "\n\(partialSummaryNote)\n"
             }
             out += "\n"
         }
@@ -114,6 +121,9 @@ enum TranscriptFormatter {
                 } else {
                     out += "- [ ] \(item.task)\n"
                 }
+            }
+            if result.actionItemsArePartial {
+                out += "\n\(partialActionItemsNote)\n"
             }
             out += "\n"
         }

@@ -253,6 +253,42 @@ struct TranscriptSummarizerTests {
     }
 }
 
+/// Real-model checks of each request shape the summary pipeline uses, gated by
+/// SERIAL_FM_TEST=1. These pin what unit fakes can't: that the count-limited
+/// schemas decode, and that plain-text replies parse.
+@Suite("Summary model requests (gated)", .serialized)
+struct SummaryModelRequestTests {
+    private static let enabled = ProcessInfo.processInfo.environment["SERIAL_FM_TEST"] == "1"
+    private static let transcript = """
+        **Dylan** (00:00:01): We need to review the launch checklist before Friday.
+        **Person 1** (00:00:15): I will write up the rollout plan and share it tomorrow.
+        **Dylan** (00:00:30): Great, and I will sync with marketing about the announcement date.
+        **Person 1** (00:00:42): Also, the pricing page still shows the old tiers, so that needs a fix.
+        """
+
+    @Test("Structured section and meeting summaries decode within their bullet limits", .enabled(if: enabled))
+    func structuredSummaries() async {
+        let model = FoundationModelsSummaryModel()
+        let section = await model.bullets(Self.transcript, request: .section, plainText: false)
+        let meeting = await model.bullets(Self.transcript, request: .meeting, plainText: false)
+        #expect(section.succeeded, "section: \(section)")
+        #expect((section.value?.count ?? 99) <= 3)
+        #expect(meeting.succeeded, "meeting: \(meeting)")
+        #expect((meeting.value?.count ?? 99) <= 6)
+    }
+
+    @Test("Plain-text fallback replies parse into bullets and action items", .enabled(if: enabled))
+    func plainTextFallback() async {
+        let model = FoundationModelsSummaryModel()
+        let bullets = await model.bullets(Self.transcript, request: .meeting, plainText: true)
+        #expect(bullets.succeeded, "bullets: \(bullets)")
+        #expect(!(bullets.value ?? []).isEmpty)
+        let actions = await model.actionItems(Self.transcript, plainText: true)
+        #expect(actions.succeeded, "actions: \(actions)")
+        #expect(!(actions.value ?? []).isEmpty)
+    }
+}
+
 private struct FakeSummarizer: TranscriptSummarizer {
     let summary: [String]
     let actionItems: [ActionItem]

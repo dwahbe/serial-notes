@@ -5,6 +5,8 @@ import Foundation
 struct FinalizedSessionResult: Sendable {
     let pendingSpeakerCount: Int
     let manualNotesCommitted: Bool
+    /// How the summary and action items were produced, for `session.json`.
+    var summaryDiagnostics: SummaryDiagnostics? = nil
 }
 
 /// The exact `TranscriptionService` surface `RecordingState` drives, as a seam
@@ -68,6 +70,9 @@ actor TranscriptionService: TranscriptionSessionManaging {
     /// Falls through to lazy construction in `spliceTopSections` if the
     /// user toggled summary on after recording started.
     private var summarizer: (any TranscriptSummarizer)?
+    /// Set by `spliceTopSections` for the session being finalized; cleared at the
+    /// start of every `endSession` so one meeting's diagnostics can't reach another.
+    private var lastSummaryDiagnostics: SummaryDiagnostics?
     private var activeSessionID: UUID?
     private var activeRewriteTaskCount = 0
     /// Timestamps of utterances whose rewrite is still in flight. `flushOldEntries`
@@ -301,6 +306,7 @@ actor TranscriptionService: TranscriptionSessionManaging {
         // buffer (e.g. from a drain-timeout abandoned consumer) must be dropped,
         // not fed into state that is being finalized.
         acceptingStreamingAudio = false
+        lastSummaryDiagnostics = nil
         self.streamingCoverage = streamingCoverage
         onPhase?(.finishingTranscript)
         for side in AudioSide.allCases {
@@ -461,7 +467,8 @@ actor TranscriptionService: TranscriptionSessionManaging {
         self.streamingCoverage = [:]
         return FinalizedSessionResult(
             pendingSpeakerCount: pendingSpeakerCount,
-            manualNotesCommitted: manualNotesCommitted
+            manualNotesCommitted: manualNotesCommitted,
+            summaryDiagnostics: lastSummaryDiagnostics
         )
     }
 
@@ -513,15 +520,28 @@ actor TranscriptionService: TranscriptionSessionManaging {
             NSLog("[SerialNotes/Speakers] offline identity pass failed: \(error.localizedDescription)")
             return nil
         }
-        // An empty output is not a successful identity pass: the streaming diarizer
-        // can still offer clips for short speakers that the offline 20-second noise
-        // floor intentionally excludes.
+        // An empty output is not a successful identity pass: leave the transcript on
+        // the streaming diarizer's labels, which can still offer clips.
         guard !identified.isEmpty else { return nil }
 
         // Re-attribute only the system entries, using their exact ASR times before
         // Markdown truncates them to whole seconds. This also makes mic exclusion
         // source-based rather than coupled to a particular display-name set.
-        let reattribution = SpeakerReattribution.reattributeEntries(transcriptEntries, speakers: identified)
+        #if DEBUG
+        // Replay-only evidence capture for the speaker-attribution lab
+        // (`SpeakerAttributionLabTests`). Inert unless the variable is set.
+        if ProcessInfo.processInfo.environment["SERIAL_DEBUG_DUMP_IDENTITY"] == "1" {
+            dumpIdentityInputs(directory: directory, entries: transcriptEntries, speakers: identified)
+        }
+        #endif
+        // Per-entry voice checks cost a short diarization each; skip them on the
+        // bounded quit path, where the proximity fallback is used instead.
+        let verifier = requirePreparedModels ? nil : await identifier.voiceVerifier(forRecordingAt: systemURL)
+        let reattribution = await SpeakerReattribution.reattributeEntries(
+            transcriptEntries,
+            speakers: identified,
+            verifier: verifier
+        )
         let reattributedEntries = reattribution.entries
         let reattributedTranscript = renderEntries(
             header: header,
@@ -587,13 +607,15 @@ actor TranscriptionService: TranscriptionSessionManaging {
         var detected: [DetectedSpeaker] = []
         var nameableCount = 0
         for (index, speaker) in identified.enumerated() {
-            let totalSpeech = speaker.cluster.totalSpeechSeconds
+            let totalSpeech = speaker.cluster.evidenceSeconds
             guard totalSpeech >= SpeakerClipExtractor.minSpeechSeconds else { continue }
             guard let label = labelsByClusterID[speaker.cluster.id] else {
                 assertionFailure("Offline speaker label missing for cluster \(speaker.cluster.id)")
                 continue
             }
-            let allSegments = speaker.cluster.segments.map { Segment(start: $0.start, end: $0.end) }
+            // Only evidence-backed speech: a zero-evidence span is the diarizer's
+            // default assignment and may hold someone else's voice.
+            let allSegments = speaker.cluster.segments.filter(\.hasEvidence).map { Segment(start: $0.start, end: $0.end) }
 
             // Only offer speech that remains in the final transcript. The final ASR
             // echo filter can intentionally remove a local voice looped into the
@@ -891,6 +913,7 @@ actor TranscriptionService: TranscriptionSessionManaging {
                     generateSummary: settings.generateSummary,
                     generateActionItems: settings.generateActionItems
                 )
+                lastSummaryDiagnostics = result.diagnostics
             }
         }
 
@@ -1102,6 +1125,75 @@ actor TranscriptionService: TranscriptionSessionManaging {
         flushOldEntries()
     }
 
+#if DEBUG
+    /// Writes the exact inputs the offline re-attribution saw — final entries
+    /// with sub-second timing and the offline speakers with per-span evidence —
+    /// to `debug-identity.json`. Replay evidence for `SpeakerAttributionLabTests`;
+    /// never compiled into release builds.
+    private func dumpIdentityInputs(directory: URL, entries: [TranscriptEntry], speakers: [IdentifiedSpeaker]) {
+        struct Dump: Encodable {
+            struct Entry: Encodable { let source: String; let speaker: String; let text: String; let timestamp: Double; let end: Double }
+            struct Speaker: Encodable { let id: String; let decision: String; let embedding: [Float]; let segments: [[Double]] }
+            let entries: [Entry]
+            let offlineSpeakers: [Speaker]
+        }
+        let dump = Dump(
+            entries: entries.map {
+                .init(source: $0.source == .system ? "system" : "mic", speaker: $0.speaker, text: $0.text, timestamp: $0.timestamp, end: $0.end)
+            },
+            offlineSpeakers: speakers.map { speaker in
+                let decision: String
+                switch speaker.decision {
+                case .confirmed(_, let name, let similarity): decision = "confirmed \(name) \(similarity)"
+                case .suggested(_, let name, let similarity): decision = "suggested \(name) \(similarity)"
+                case .anonymous: decision = "anonymous"
+                }
+                return .init(id: speaker.cluster.id, decision: decision, embedding: speaker.cluster.embedding,
+                             segments: speaker.cluster.segments.map { [$0.start, $0.end, Double($0.quality)] })
+            }
+        )
+        if let data = try? JSONEncoder().encode(dump) {
+            try? data.write(to: directory.appendingPathComponent("debug-identity.json"))
+        }
+    }
+
+    // MARK: - Test hooks (debug builds only)
+    //
+    // The rewrite drain's deadline is a property of `drainRewriteTasks` alone —
+    // it needs an in-flight rewrite and nothing else. Standing up a real session
+    // to reach it would drag in FluidAudio model loading and on-disk transcript
+    // state, which would make the regression slow and would test the wrong
+    // thing. These hooks prime only the fields the drain actually reads, and
+    // spawn the rewrite through the production path (`enqueueRewrittenEntry`)
+    // so the bookkeeping under test is the real bookkeeping.
+
+    /// Give the service just enough session identity for `enqueueRewrittenEntry`
+    /// to accept work. No models, no transcript handle — `writeEntries` already
+    /// no-ops without one.
+    func primeRewriteDrainForTesting(rewriter: any TranscriptRewriter) {
+        activeSessionID = UUID()
+        self.rewriter = rewriter
+    }
+
+    /// Spawn one detached rewrite through the production path.
+    func spawnRewriteForTesting(text: String, timestamp: TimeInterval) {
+        enqueueRewrittenEntry(
+            source: .mic,
+            speaker: "You",
+            text: text,
+            timestamp: timestamp,
+            end: timestamp + 1
+        )
+    }
+
+    /// Await the real drain, deadline and all.
+    func drainRewriteTasksForTesting() async {
+        await drainRewriteTasks()
+    }
+
+    var activeRewriteTaskCountForTesting: Int { activeRewriteTaskCount }
+#endif
+
     private func drainRewriteTasks() async {
         guard activeRewriteTaskCount > 0 else {
             rewriteTasks.removeAll()
@@ -1113,20 +1205,25 @@ actor TranscriptionService: TranscriptionSessionManaging {
         // a safety net so a wedged on-device FM call can't hang the user's
         // "Stop" press indefinitely. On timeout we cancel the remaining tasks
         // and resume any waiting continuations so endSession can proceed.
-        let timedOut = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { [weak self] in
-                await self?.awaitNaturalDrain()
-                return false
-            }
-            group.addTask {
-                try? await Task.sleep(for: Self.rewriteDrainTimeout)
-                return true
-            }
-            defer { group.cancelAll() }
-            return await group.next() ?? false
+        //
+        // This *must* use the resume-once gate rather than a task group, and the
+        // ordering is the reason. `awaitNaturalDrain` parks on a checked
+        // continuation that only `resumeRewriteDrainContinuations` can resume —
+        // cancellation cannot. A task group does not return until every child
+        // completes, so the timeout branch below (which is what finally resumes
+        // that continuation, via `cancelOutstandingRewriteTasks`) sat behind a
+        // child that was waiting for it: a deadlock that made the 5s bound on
+        // Stop hold only when the wedged rewrite happened to finish anyway.
+        // `awaitOrTimeout` returns on the deadline and leaves the waiter parked
+        // for us to release here, breaking the cycle.
+        // Explicit `-> Void` so this picks the Bool convenience overload rather
+        // than inferring `T == Void?` from the optional-chained call.
+        let drained = await awaitOrTimeout(Self.rewriteDrainTimeout) { [weak self] () async -> Void in
+            guard let self else { return }
+            await self.awaitNaturalDrain()
         }
 
-        if timedOut {
+        if !drained {
             NSLog("[SerialNotes/Transcription] rewrite drain timed out after %.1fs — cancelling %d pending task(s)",
                   Double(Self.rewriteDrainTimeout.components.seconds),
                   activeRewriteTaskCount)
@@ -1136,7 +1233,21 @@ actor TranscriptionService: TranscriptionSessionManaging {
         }
     }
 
+    /// Park until every in-flight rewrite has reported in. Resumable *only* by
+    /// `resumeRewriteDrainContinuations` — task cancellation does not resume a
+    /// checked continuation, which is why `drainRewriteTasks` bounds its own
+    /// wait rather than trying to cancel this. A caller that gives up leaves its
+    /// continuation parked here; the timeout path resumes it immediately after,
+    /// so the orphaned waiter always unwinds exactly once.
     private func awaitNaturalDrain() async {
+        // Re-check before parking. `drainRewriteTasks` reads the count, then
+        // hands this call to a fresh task, so the last rewrite can finish in the
+        // gap — resuming a continuation list that is still empty. Parking after
+        // that would wait out the entire deadline for work that is already done,
+        // turning every fast finalization into a 5s stall. The guard and the
+        // append below both run on the actor with no suspension between them, so
+        // `rewriteTaskFinished` cannot interleave.
+        guard activeRewriteTaskCount > 0 else { return }
         await withCheckedContinuation { continuation in
             rewriteDrainContinuations.append(continuation)
         }

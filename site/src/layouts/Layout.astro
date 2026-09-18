@@ -1,10 +1,18 @@
 ---
 import "../styles/global.css";
 import { SITE } from "../consts";
+import { SITE_CARD_PATH } from "../lib/ogCard";
 import Analytics from "@vercel/analytics/astro";
 
 interface Props {
   title?: string;
+  /**
+   * Title for link previews (og:title / twitter:title) when it should differ
+   * from the tab title — /changelog previews its latest release this way.
+   */
+  socialTitle?: string;
+  /** Root-relative path of the link-preview image; defaults to the site card. */
+  socialImage?: string;
   description?: string;
   /**
    * Opt out of the Vercel Analytics beacon. The Notion OAuth callback pages
@@ -14,7 +22,13 @@ interface Props {
   analytics?: boolean;
 }
 
-const { title = SITE.title, description = SITE.description, analytics = true } = Astro.props;
+const {
+  title = SITE.title,
+  socialTitle = title,
+  socialImage = SITE_CARD_PATH,
+  description = SITE.description,
+  analytics = true,
+} = Astro.props;
 
 const siteOrigin = Astro.site ?? SITE.url;
 
@@ -25,10 +39,9 @@ const path = Astro.url.pathname;
 const normalizedPath = path.endsWith("/") ? path : `${path}/`;
 const canonical = new URL(normalizedPath, siteOrigin).href;
 
-// Absolute URL for the build-time-generated social card (see src/pages/og.png.ts).
-// The ?v= busts per-URL link-preview caches (iMessage, Slack, etc.) — bump it
-// whenever the card artwork changes, or clients keep showing the stale image.
-const ogImage = new URL("/og.png?v=2", siteOrigin).href;
+// Absolute URL for the link-preview card: the site card (src/pages/og.png.ts)
+// unless a page supplies its own.
+const ogImage = new URL(socialImage, siteOrigin).href;
 
 // Structured data: a free macOS SoftwareApplication + the WebSite it lives on.
 // Gives search engines an explicit, rich-result-eligible description of the app
@@ -103,18 +116,18 @@ const jsonLd = {
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content={SITE.name} />
     <meta property="og:locale" content="en_US" />
-    <meta property="og:title" content={title} />
+    <meta property="og:title" content={socialTitle} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
     <meta property="og:image" content={ogImage} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content={title} />
+    <meta property="og:image:alt" content={socialTitle} />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content={title} />
+    <meta name="twitter:title" content={socialTitle} />
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={ogImage} />
-    <meta name="twitter:image:alt" content={title} />
+    <meta name="twitter:image:alt" content={socialTitle} />
 
     <!-- Structured data (schema.org) -->
     <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} is:inline />

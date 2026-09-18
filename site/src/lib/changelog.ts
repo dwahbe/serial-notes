@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { SITE } from "../consts";
-import { fetchRawReleases } from "./github";
+import { fetchRawReleases, githubApi, type GitHubRelease } from "./github";
+import { CARD_DESIGN_VERSION } from "./ogCard";
 
 // ── GitHub source ─────────────────────────────────────────────
 // The GitHub Releases page stays the single source of truth for release notes
@@ -16,17 +18,28 @@ export interface Release {
   body: string; // raw Markdown
 }
 
+const toRelease = (r: GitHubRelease): Release => ({
+  version: r.tag_name.replace(/^v/, ""),
+  publishedAt: r.published_at!,
+  url: r.html_url,
+  body: (r.body ?? "").replace(/\r\n/g, "\n"),
+});
+
 export async function fetchReleases(): Promise<Release[]> {
   const raw = await fetchRawReleases();
   return raw
     .filter((r) => !r.draft && r.published_at)
-    .map((r) => ({
-      version: r.tag_name.replace(/^v/, ""),
-      publishedAt: r.published_at!,
-      url: r.html_url,
-      body: (r.body ?? "").replace(/\r\n/g, "\n"),
-    }))
+    .map(toRelease)
     .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt));
+}
+
+/** One published release by version, or null if there's no such release. */
+export async function fetchRelease(version: string): Promise<Release | null> {
+  const res = await githubApi(`/releases/tags/${encodeURIComponent(`v${version}`)}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub API failed (${res.status})`);
+  const r: GitHubRelease = await res.json();
+  return r.draft || !r.published_at ? null : toRelease(r);
 }
 
 // ── Markdown ──────────────────────────────────────────────────
@@ -168,13 +181,17 @@ function safeHref(url: string, base: string): string | null {
 const anchor = (href: string, inner: string) =>
   `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" class="text-link">${inner}</a>`;
 
-// Bold, then italic, applied to already-escaped text. Delimiters must hug
-// non-space text (Markdown's flanking rule), so "2 * 3 and 4 * 5" stays
-// literal, and italic can't start or end inside a word or a `**` pair.
+// Emphasis delimiters must hug non-space text (Markdown's flanking rule), so
+// "2 * 3 and 4 * 5" stays literal, and italic can't start or end inside a
+// word or a `**` pair.
+const BOLD = /\*\*(?=\S)(.+?)(?<=\S)\*\*/g;
+const ITALIC = /(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])/g;
+
+// Bold, then italic, applied to already-escaped text.
 const emphasis = (html: string) =>
   html
-    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '<strong class="font-medium text-ink">$1</strong>')
-    .replace(/(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])/g, "<em>$1</em>");
+    .replace(BOLD, '<strong class="font-medium text-ink">$1</strong>')
+    .replace(ITALIC, "<em>$1</em>");
 
 const CODE_SPAN = /``(.+?)``|`([^`]+?)`/g;
 const LINK = /\[([^\]]+)\]\(([^)\s]+)\)/g;
@@ -182,7 +199,7 @@ const BARE_URL = /\bhttps?:\/\/[^\s<>"'`]+/g;
 // Placeholders for finished HTML (code spans, links). Private-use characters:
 // they survive escaping untouched, no emphasis pattern can match them, and
 // release text won't contain them.
-const SLOT = /(\d+)/g;
+const SLOT = /\uE000(\d+)\uE001/g;
 
 /**
  * Inline Markdown → HTML. Anything that must not be re-interpreted is rendered
@@ -193,7 +210,7 @@ const SLOT = /(\d+)/g;
  */
 export function renderInline(src: string, base = `${SITE.github}/`): string {
   const held: string[] = [];
-  const hold = (html: string) => `${held.push(html) - 1}`;
+  const hold = (html: string) => `\uE000${held.push(html) - 1}\uE001`;
 
   // Double-backtick spans first: they exist precisely to hold a backtick.
   let text = src.replace(CODE_SPAN, (_m, dbl, single) =>
@@ -223,6 +240,18 @@ export function renderInline(src: string, base = `${SITE.github}/`): string {
   return restore(emphasis(escapeHtml(text)));
 }
 
+/**
+ * Inline Markdown → plain text, for places markup can't go (the link-preview
+ * title): code spans keep their contents, links keep their label, and
+ * emphasis markers drop. Output is unescaped — Astro escapes attributes.
+ */
+export const plainText = (src: string) =>
+  src
+    .replace(CODE_SPAN, (_m, dbl, single) => String(dbl ?? single).trim())
+    .replace(LINK, "$1")
+    .replace(BOLD, "$1")
+    .replace(ITALIC, "$1");
+
 /** UTC, so every reader sees the same date the server rendered. */
 export const formatDate = (iso: string) =>
   new Date(iso).toLocaleDateString("en-US", {
@@ -231,6 +260,33 @@ export const formatDate = (iso: string) =>
     day: "numeric",
     timeZone: "UTC",
   });
+
+/**
+ * What a release's link preview says. The page puts the headline in og:title
+ * and this into the card's URL; the card route draws exactly this.
+ */
+export function releaseCardText(release: Release, parsed: ParsedRelease) {
+  const headline = parsed.headline ? plainText(parsed.headline) : null;
+  return {
+    socialTitle: `Serial Notes ${release.version}${headline ? `: ${headline}` : ""}`,
+    title: headline ?? `Serial Notes ${release.version}`,
+    description: `Version ${release.version} · ${formatDate(release.publishedAt)}`,
+  };
+}
+
+/**
+ * A release card's URL: its version plus a short hash of what it shows and the
+ * card design. Chat apps cache previews per URL for days, so an edited headline
+ * or a redesign must mean a new URL. The card route redirects any other `h` to
+ * this one, so only these URLs ever get drawn and cached.
+ */
+export function releaseCardPath(version: string, card: { title: string; description: string }) {
+  const h = createHash("sha256")
+    .update(`${CARD_DESIGN_VERSION}\n${card.title}\n${card.description}`)
+    .digest("base64url")
+    .slice(0, 8);
+  return `/changelog/og/${version}.png?h=${h}`;
+}
 
 /** Stable, URL-safe anchor for deep links: 0.3.2 → "v0-3-2". */
 export const anchorFor = (version: string) =>

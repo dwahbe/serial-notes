@@ -9,6 +9,8 @@ import {
   fetchReleases,
   formatDate,
   parseRelease,
+  releaseCardPath,
+  releaseCardText,
   renderInline,
   type Release,
 } from "../lib/changelog";
@@ -58,11 +60,20 @@ const entries = releases
   .filter(({ parsed }) => parsed.blocks.length > 0);
 
 const title = "Changelog — Serial Notes";
+// A shared link previews the newest release: og:title is its version and
+// headline, and og:image its own card (src/pages/changelog/og/[version].png.ts).
+// Placeholder releases are already filtered out, so this is always a real
+// write-up. The card URL carries a hash of its text and design, because chat
+// apps cache a preview per URL — an edited headline has to be a new URL.
+const latest = entries[0];
+const card = latest && releaseCardText(latest.release, latest.parsed);
+const socialTitle = card?.socialTitle ?? title;
+const socialImage = latest && card ? releaseCardPath(latest.release.version, card) : undefined;
 const description =
   "Every Serial Notes release: what changed in transcription, meeting detection, summaries, the notepad, and exports.";
 ---
 
-<Layout title={title} description={description}>
+<Layout title={title} socialTitle={socialTitle} socialImage={socialImage} description={description}>
   <Nav />
 
   <main

@@ -1,18 +1,20 @@
 ---
 import { SITE } from "../consts";
+import { GITHUB_REPO, githubApi } from "../lib/github";
 import { formatStars } from "../scripts/githubStars";
 
-// Repo "owner/name" parsed from the GitHub URL, used for the stars API +
-// passed to the client script via data-repo so there's no second source.
-const repo = new URL(SITE.github).pathname.replace(/^\/|\/$/g, "");
+// Repo "owner/name", passed to the client script via data-repo so there's no
+// second source.
+const repo = GITHUB_REPO;
 
-// Bake an initial star count at build time so it renders without JS and avoids
-// a flash. The client script refreshes it to the live value on page load.
+// Bake an initial star count into the HTML so it renders without JS and avoids
+// a flash; the client script refreshes it to the live value on page load. On
+// prerendered pages this runs once at build, but on an on-demand page
+// (/changelog) it runs on every render, hence the short timeout: a stalled
+// GitHub must cost a missing badge, never a hung page.
 let stars: number | null = null;
 try {
-  const res = await fetch(`https://api.github.com/repos/${repo}`, {
-    headers: { Accept: "application/vnd.github+json" },
-  });
+  const res = await githubApi("", { timeoutMs: 3_000 });
   if (res.ok) {
     const data = await res.json();
     if (typeof data?.stargazers_count === "number") stars = data.stargazers_count;

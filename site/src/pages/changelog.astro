@@ -1,0 +1,196 @@
+---
+import Layout from "../layouts/Layout.astro";
+import Nav from "../components/Nav.astro";
+import Cta from "../components/Cta.astro";
+import Footer from "../components/Footer.astro";
+import { SITE } from "../consts";
+import {
+  anchorFor,
+  fetchReleases,
+  formatDate,
+  parseRelease,
+  renderInline,
+  type Release,
+} from "../lib/changelog";
+
+// Rendered on demand rather than at build time, because a release is *not* a
+// site commit: CI publishes the GitHub Release and then commits appcast.xml to
+// the repo root, which `vercel.json`'s ignoreCommand deliberately skips — and
+// the human-written notes land as an edit to the release body after that. A
+// prerendered page would bake CI's generated notes and never refresh. The CDN
+// headers below mean GitHub is hit a few times an hour at most, and
+// stale-while-revalidate keeps serving the last good copy while it refreshes.
+export const prerender = false;
+
+let releases: Release[] = [];
+let failed = false;
+try {
+  releases = await fetchReleases();
+} catch {
+  // GitHub down or rate-limited: the page still renders, pointing at the
+  // source. Never cache a failure — retry on the next request.
+  failed = true;
+}
+
+if (failed) {
+  // 503, not 200: a crawler arriving mid-outage must not index the fallback
+  // as the changelog's content. Visitors still get the page below.
+  Astro.response.status = 503;
+  Astro.response.headers.set("Retry-After", "600");
+}
+Astro.response.headers.set(
+  "Cache-Control",
+  failed
+    ? "no-store"
+    : "public, s-maxage=600, stale-while-revalidate=86400",
+);
+
+const entries = releases
+  .map((release) => ({
+    release,
+    parsed: parseRelease(release.body),
+    anchor: anchorFor(release.version),
+    // Relative links resolve against the release's own page, as on GitHub.
+    md: (src: string) => renderInline(src, release.url),
+  }))
+  // A release with no notes of its own (CI's placeholder, before the real
+  // write-up is edited in) stays off the page rather than showing up empty.
+  .filter(({ parsed }) => parsed.blocks.length > 0);
+
+const title = "Changelog — Serial Notes";
+const description =
+  "Every Serial Notes release: what changed in transcription, meeting detection, summaries, the notepad, and exports.";
+---
+
+<Layout title={title} description={description}>
+  <Nav />
+
+  <main
+    class="relative mx-auto max-w-6xl [box-shadow:inset_1px_0_0_0_var(--color-line),1px_0_0_0_var(--color-line)]"
+  >
+    <span class="cross bottom-0 left-0"></span>
+    <span class="cross bottom-0 -right-px"></span>
+
+    <section class="px-5 pb-10 pt-14 sm:px-8 sm:pt-20">
+      <div class="max-w-2xl">
+        <p class="font-mono text-[12px] uppercase tracking-[0.18em] text-faint">Changelog</p>
+        <h1
+          class="tracking-tightest mt-3 text-balance text-4xl font-semibold leading-[1.05] text-ink sm:text-5xl"
+        >
+          What's new in Serial Notes
+        </h1>
+      </div>
+    </section>
+
+    {
+      failed && (
+        <section class="px-5 pb-20 sm:px-8">
+          <div class="max-w-2xl rounded-xl border border-line bg-line-soft px-5 py-4">
+            <p class="text-[15px] leading-relaxed text-muted">
+              The release list couldn't be loaded just now. You can read every
+              release on{" "}
+              <a
+                href={`${SITE.github}/releases`}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-link"
+              >
+                GitHub
+              </a>
+              .
+            </p>
+          </div>
+        </section>
+      )
+    }
+
+    {
+      entries.length > 0 && (
+        <section class="px-5 pb-8 sm:px-8">
+          {entries.map(({ release, parsed, anchor, md }) => (
+            <article
+              id={anchor}
+              class="scroll-mt-24 border-t border-line py-12 sm:py-14"
+            >
+              <div class="max-w-2xl break-words">
+                {/* Version and date share one quiet style so the headline is
+                    the only thing that stands out; doubles as the permalink. */}
+                <a
+                  href={`#${anchor}`}
+                  class="text-[15px] text-faint transition-colors hover:text-muted"
+                >
+                  {release.version}
+                  <span aria-hidden="true" class="mx-1.5">·</span>
+                  <time datetime={release.publishedAt}>
+                    {formatDate(release.publishedAt)}
+                  </time>
+                </a>
+
+                {parsed.headline ? (
+                  <h2
+                    class="mt-4 text-balance text-[24px] font-semibold leading-[1.2] tracking-tight text-ink sm:text-[28px]"
+                    set:html={md(parsed.headline)}
+                  />
+                ) : (
+                  // Older entries open with their own section heading; keep a
+                  // heading in the outline for screen readers without
+                  // repeating the version already shown in the line above.
+                  <h2 class="sr-only">Version {release.version}</h2>
+                )}
+
+                {parsed.blocks.map((block) =>
+                  block.kind === "list" ? (
+                    <ul class="mt-6 space-y-4">
+                      {block.items.map((item) => (
+                        <li class="relative text-pretty pl-[18px] text-[15.5px] leading-relaxed text-muted">
+                          <span
+                            aria-hidden="true"
+                            class="absolute left-0 top-[0.72em] size-[3px] rounded-full bg-ink/25"
+                          />
+                          <span set:html={md(item)} />
+                        </li>
+                      ))}
+                    </ul>
+                  ) : block.kind === "heading" ? (
+                    block.level <= 3 ? (
+                      <h3
+                        class="mt-9 font-mono text-[12px] uppercase tracking-[0.18em] text-faint"
+                        set:html={md(block.text)}
+                      />
+                    ) : (
+                      <h4
+                        class="mt-7 text-[16px] font-semibold tracking-tight text-ink"
+                        set:html={md(block.text)}
+                      />
+                    )
+                  ) : (
+                    <p
+                      class="mt-5 text-pretty text-[15.5px] leading-relaxed text-muted"
+                      set:html={md(block.text)}
+                    />
+                  ),
+                )}
+
+                <p class="mt-7 text-[13px] text-faint">
+                  <a
+                    href={release.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="transition-colors hover:text-ink"
+                  >
+                    Release on GitHub
+                  </a>
+                </p>
+              </div>
+            </article>
+          ))}
+        </section>
+      )
+    }
+
+    <Cta />
+  </main>
+
+  <Footer />
+</Layout>
+

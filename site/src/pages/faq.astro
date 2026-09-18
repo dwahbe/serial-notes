@@ -11,7 +11,7 @@ import { SITE } from "../consts";
 const faqs: { q: string; a: string }[] = [
   {
     q: "Is Serial Notes really free?",
-    a: `Yes — free and open source under the MIT license, with no tiers, caps, accounts, or upsells. The full source is on <a href="${SITE.github}" target="_blank" rel="noopener noreferrer" class="faq-link">GitHub</a>.`,
+    a: `Yes — free and open source under the MIT license, with no tiers, caps, accounts, or upsells. The full source is on <a href="${SITE.github}" target="_blank" rel="noopener noreferrer" class="text-link">GitHub</a>.`,
   },
   {
     q: "Does my audio or transcript ever leave my Mac?",
@@ -95,8 +95,8 @@ const description =
             href={`${SITE.github}/issues`}
             target="_blank"
             rel="noopener noreferrer"
-            class="faq-link">Open an issue</a
-          > or email <a href={`mailto:${SITE.email}`} class="faq-link">{SITE.email}</a
+            class="text-link">Open an issue</a
+          > or email <a href={`mailto:${SITE.email}`} class="text-link">{SITE.email}</a
           > and we'll answer it.
         </p>
       </div>
@@ -119,16 +119,3 @@ const description =
   <Footer />
 </Layout>
 
-<style is:global>
-  .faq-link {
-    color: var(--color-ink);
-    font-weight: 500;
-    text-decoration: underline;
-    text-decoration-color: var(--color-line);
-    text-underline-offset: 3px;
-    transition: text-decoration-color 0.15s ease;
-  }
-  .faq-link:hover {
-    text-decoration-color: var(--color-faint);
-  }
-</style>

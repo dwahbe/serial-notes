@@ -62,7 +62,7 @@ let pingsError: string | null = null;
 
 if (authed) {
   try {
-    releases = await fetchReleaseStats(getSecret("GITHUB_TOKEN"));
+    releases = await fetchReleaseStats();
   } catch (e) {
     releasesError = e instanceof Error ? e.message : String(e);
   }

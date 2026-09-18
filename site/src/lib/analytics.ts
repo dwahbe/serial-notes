@@ -1,4 +1,4 @@
-import { SITE } from "../consts";
+import { fetchRawReleases } from "./github";
 
 // Supabase project backing the appcast ping counter. Both values are public by
 // design (the publishable key maps to the `anon` role, which can only execute
@@ -8,8 +8,6 @@ import { SITE } from "../consts";
 export const SUPABASE_URL = "https://kwkgrtoaduryfdgqjnwf.supabase.co";
 export const SUPABASE_PUBLISHABLE_KEY =
   "sb_publishable_NANPtL0onCmGZAYsUkuqfg_33otXt6x";
-
-const GITHUB_REPO = SITE.github.replace("https://github.com/", "");
 
 /**
  * Count one Sparkle update check. Stores (UTC day, app version, count) and
@@ -67,29 +65,14 @@ export interface ReleaseStat {
 /**
  * Per-release download totals from the GitHub API. Counts include Sparkle
  * auto-update downloads, so they're a ceiling on installs, not a user count.
- * Unauthenticated is fine for a single-admin page; GITHUB_TOKEN raises the
- * rate limit if Vercel's shared egress IPs ever run into 403s.
  */
-export async function fetchReleaseStats(token?: string): Promise<ReleaseStat[]> {
-  const res = await fetch(
-    `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100`,
-    {
-      headers: {
-        Accept: "application/vnd.github+json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      signal: AbortSignal.timeout(10_000),
-    },
-  );
-  if (!res.ok) throw new Error(`GitHub API failed (${res.status})`);
-  const releases: Array<{
-    tag_name: string;
-    published_at: string;
-    assets: Array<{ download_count: number }>;
-  }> = await res.json();
-  return releases.map((r) => ({
-    tag: r.tag_name,
-    publishedAt: r.published_at,
-    downloads: r.assets.reduce((sum, a) => sum + a.download_count, 0),
-  }));
+export async function fetchReleaseStats(): Promise<ReleaseStat[]> {
+  const releases = await fetchRawReleases();
+  return releases
+    .filter((r) => !r.draft && r.published_at)
+    .map((r) => ({
+      tag: r.tag_name,
+      publishedAt: r.published_at!,
+      downloads: r.assets.reduce((sum, a) => sum + a.download_count, 0),
+    }));
 }

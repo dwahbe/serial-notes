@@ -11,7 +11,8 @@ export default defineConfig({
   site: 'https://serialnotes.app',
   // Static-first: every existing page prerenders exactly as before; only routes
   // that opt out with `export const prerender = false` (/admin, /appcast.xml,
-  // /oauth/notion/start, /api/notion/token) run as Vercel server functions.
+  // /changelog, /oauth/notion/start, /api/notion/token) run as Vercel server
+  // functions.
   // The two /oauth/notion/*callback pages stay static — they only bounce the
   // browser into the app's custom URL scheme.
   adapter: vercel(),

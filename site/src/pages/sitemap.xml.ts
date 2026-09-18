@@ -7,7 +7,7 @@ import { SITE } from "../consts";
 // of truth, matching robots.txt.ts.
 export const prerender = true;
 
-const routes = ["", "compare", "faq"]; // "" → SITE.url + "/"
+const routes = ["", "compare", "faq", "changelog"]; // "" → SITE.url + "/"
 
 export const GET: APIRoute = () => {
   const urls = routes

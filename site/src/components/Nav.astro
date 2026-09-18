@@ -1,6 +1,8 @@
 ---
 import Logo from "./Logo.astro";
 import { SITE } from "../consts";
+
+const onChangelog = Astro.url.pathname.replace(/\/$/, "") === "/changelog";
 ---
 
 <header
@@ -17,6 +19,19 @@ import { SITE } from "../consts";
     </div>
 
     <div class="flex items-center gap-1.5 sm:gap-2">
+      <!-- Text-only link, so it drops below sm where the bar has no room; the
+           footer carries it on phones. -->
+      <a
+        href="/changelog/"
+        aria-current={onChangelog ? "page" : undefined}
+        class:list={[
+          "hidden items-center rounded-lg px-3 py-2 text-sm font-medium transition-colors hover:bg-line-soft hover:text-ink sm:inline-flex",
+          onChangelog ? "text-ink" : "text-muted",
+        ]}
+      >
+        Changelog
+      </a>
+
       <a
         href={SITE.github}
         target="_blank"

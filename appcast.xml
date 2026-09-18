@@ -6,6 +6,15 @@
     <description>Most recent updates to Serial Notes.</description>
     <language>en</language>
     <item>
+      <title>Version 0.4.0</title>
+      <link>https://github.com/dwahbe/serial-notes/releases/tag/v0.4.0</link>
+      <sparkle:version>173</sparkle:version>
+      <sparkle:shortVersionString>0.4.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <pubDate>Fri, 18 Sep 2026 12:25:46 -0000</pubDate>
+      <enclosure url="https://github.com/dwahbe/serial-notes/releases/download/v0.4.0/SerialNotes.dmg" sparkle:edSignature="FLpkmFOEX/fMm5RSekkyXU2KjNm4Yq2GMFUAx7tj6M2Ula/GncLUJjZSHwqR/06QJl8KHiAdJ1jVF47etFBgDA==" length="5124146" type="application/octet-stream" />
+    </item>
+    <item>
       <title>Version 0.3.2</title>
       <link>https://github.com/dwahbe/serial-notes/releases/tag/v0.3.2</link>
       <sparkle:version>170</sparkle:version>
